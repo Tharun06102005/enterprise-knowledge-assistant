@@ -12,11 +12,14 @@ from app.main import app
 from app.models import EMBEDDING_DIMENSION, Chunk, Document
 from app.rag import (
     DEFAULT_GROQ_MODEL,
+    GroqModelNotFoundError,
     NO_CONTEXT_MESSAGE,
     SYSTEM_PROMPT,
     build_rag_prompt,
     chunk_text,
     extract_pages,
+    get_groq_model,
+    raise_if_model_not_found,
 )
 from tests.conftest import make_pdf_bytes
 
@@ -226,7 +229,56 @@ def test_build_rag_prompt_restricts_to_context():
     assert "handbook.pdf" in user_prompt
     assert "Page 3" in user_prompt
     assert "Remote work is allowed on Fridays." in user_prompt
-    assert "llama-3.3-70b" in DEFAULT_GROQ_MODEL
+    assert "openai/gpt-oss-120b" == DEFAULT_GROQ_MODEL
+
+
+def test_groq_model_env_override_and_model_not_found_handling(
+    test_db_session_factory, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    assert get_groq_model() == "openai/gpt-oss-120b"
+
+    monkeypatch.setenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+    assert get_groq_model() == "qwen/qwen3.8-27b"
+
+    with pytest.raises(GroqModelNotFoundError, match="GROQ_MODEL"):
+        raise_if_model_not_found(Exception("model_not_found: bad model"), "bad-model")
+
+    session_factory, _upload_dir = test_db_session_factory
+    with session_factory() as db:
+        doc = Document(
+            filename="faq.txt",
+            content_type="text/plain",
+            file_size=50,
+            storage_path="/tmp/faq.txt",
+            status="indexed",
+        )
+        db.add(doc)
+        db.flush()
+        db.add(
+            Chunk(
+                document_id=doc.id,
+                chunk_index=0,
+                text="Support hours are 9 to 5.",
+                page_number=1,
+                source_filename="faq.txt",
+                embedding=_basis_vector(0),
+            )
+        )
+        db.commit()
+
+    def raise_missing_model(*_args, **_kwargs):
+        raise GroqModelNotFoundError(
+            "Groq model 'bad-model' was not found. Set GROQ_MODEL to an available model."
+        )
+
+    monkeypatch.setattr("app.main.embed_query", lambda _q: _basis_vector(0))
+    monkeypatch.setattr("app.main.generate_answer", raise_missing_model)
+
+    client = TestClient(app)
+    response = client.post("/ask", json={"question": "Support hours?"})
+    assert response.status_code == 503
+    assert "GROQ_MODEL" in response.json()["detail"]
 
 
 def test_pgvector_cosine_distance_compiles_for_postgresql():

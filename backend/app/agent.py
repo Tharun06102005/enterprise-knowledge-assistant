@@ -10,7 +10,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models import Ticket
-from app.rag import DEFAULT_TOP_K, embed_query, get_groq_model, retrieve_relevant_chunks
+from app.rag import (
+    DEFAULT_TOP_K,
+    embed_query,
+    get_groq_model,
+    raise_if_model_not_found,
+    retrieve_relevant_chunks,
+)
 from app.settings_service import (
     DEFAULT_ASSISTANT_TONE,
     DEFAULT_COMPANY_NAME,
@@ -330,13 +336,17 @@ def run_agent(
 
     for iteration in range(1, max_iterations + 1):
         logger.info("Agent iteration %d/%d using model=%s", iteration, max_iterations, model_name)
-        completion = groq_client.chat.completions.create(
-            model=model_name,
-            messages=messages,
-            tools=TOOL_DEFINITIONS,
-            tool_choice="auto",
-            temperature=0.0,
-        )
+        try:
+            completion = groq_client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                tools=TOOL_DEFINITIONS,
+                tool_choice="auto",
+                temperature=0.0,
+            )
+        except Exception as exc:
+            raise_if_model_not_found(exc, model_name)
+            raise
         assistant_msg = completion.choices[0].message
         requested_calls = getattr(assistant_msg, "tool_calls", None) or []
 

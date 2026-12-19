@@ -313,3 +313,26 @@ def test_agent_returns_503_when_groq_api_key_missing(
     response = client.post("/agent", json={"message": "Help me"})
     assert response.status_code == 503
     assert "GROQ_API_KEY" in response.json()["detail"]
+
+
+def test_agent_returns_clear_error_when_model_not_found(
+    test_db_session_factory, monkeypatch: pytest.MonkeyPatch
+):
+    from groq import NotFoundError
+    import httpx
+
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp = httpx.Response(404, request=req)
+    missing_err = NotFoundError("model_not_found", response=resp, body=None)
+
+    fake_client = MagicMock()
+    fake_client.chat.completions.create.side_effect = missing_err
+    monkeypatch.setenv("GROQ_MODEL", "deprecated-model")
+    monkeypatch.setattr("app.agent.create_groq_client", lambda: fake_client)
+
+    client = TestClient(app)
+    response = client.post("/agent", json={"message": "Search docs"})
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "deprecated-model" in detail
+    assert "GROQ_MODEL" in detail

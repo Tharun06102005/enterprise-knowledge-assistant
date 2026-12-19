@@ -24,10 +24,26 @@ DEFAULT_CHUNK_SIZE = 500
 DEFAULT_CHUNK_OVERLAP = 100
 DEFAULT_TOP_K = 4
 DEFAULT_MIN_SIMILARITY = 0.25
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 NO_CONTEXT_MESSAGE = (
     "I could not find relevant information in the uploaded documents to answer your question."
 )
+
+
+class GroqModelNotFoundError(RuntimeError):
+    """Raised when the configured GROQ_MODEL is unavailable or inaccessible."""
+
+
+def raise_if_model_not_found(exc: Exception, model_name: str) -> None:
+    """Translate Groq model-not-found errors into a clear configuration error."""
+    from groq import NotFoundError
+
+    if isinstance(exc, NotFoundError) or "model_not_found" in str(exc).lower():
+        raise GroqModelNotFoundError(
+            f"Groq model '{model_name}' was not found or is not accessible. "
+            "Set the GROQ_MODEL environment variable to an available model "
+            f"(for example, {DEFAULT_GROQ_MODEL})."
+        ) from exc
 
 SYSTEM_PROMPT = (
     "You are an enterprise knowledge assistant. Answer the user's question using ONLY "
@@ -261,13 +277,14 @@ def generate_answer(
     company_name: str = DEFAULT_COMPANY_NAME,
     assistant_tone: str = DEFAULT_ASSISTANT_TONE,
 ) -> str:
-    """Send the retrieved context and question to Groq (Llama 3.3 70B)."""
+    """Send the retrieved context and question to Groq (configurable via GROQ_MODEL)."""
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise RuntimeError("GROQ_API_KEY is not configured.")
 
     from groq import Groq
 
+    model_name = get_groq_model()
     system_prompt, user_prompt = build_rag_prompt(
         question,
         chunks,
@@ -275,14 +292,18 @@ def generate_answer(
         assistant_tone=assistant_tone,
     )
     client = Groq(api_key=api_key)
-    completion = client.chat.completions.create(
-        model=get_groq_model(),
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.0,
-    )
+    try:
+        completion = client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.0,
+        )
+    except Exception as exc:
+        raise_if_model_not_found(exc, model_name)
+        raise
     content = completion.choices[0].message.content
     if not content:
         raise ValueError("Groq returned an empty response.")

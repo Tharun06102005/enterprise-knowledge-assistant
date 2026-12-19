@@ -19,6 +19,7 @@ from app.agent import run_agent
 from app.database import get_db, init_db
 from app.models import Chunk, Document
 from app.rag import (
+    GroqModelNotFoundError,
     NO_CONTEXT_MESSAGE,
     embed_query,
     embed_texts,
@@ -330,6 +331,12 @@ def ask_question(
             company_name=settings.company_name,
             assistant_tone=settings.assistant_tone,
         )
+    except GroqModelNotFoundError as exc:
+        logger.error("Groq model not found during /ask: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
     except RuntimeError as exc:
         logger.error("LLM configuration error: %s", exc)
         raise HTTPException(
@@ -380,6 +387,12 @@ def run_agent_endpoint(
             assistant_tone=settings.assistant_tone,
             top_k=settings.top_k,
         )
+    except GroqModelNotFoundError as exc:
+        logger.error("Groq model not found during /agent: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
     except RuntimeError as exc:
         logger.error("Agent configuration error: %s", exc)
         raise HTTPException(

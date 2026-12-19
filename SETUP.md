@@ -10,7 +10,7 @@ Provision a dedicated database and environment file for each client deployment:
    - `GROQ_API_KEY` — Client-scoped Groq API key (for separate billing and rate limits).
    - `DATABASE_URL` — Connection string pointing to the client's PostgreSQL 16+ database with the `pgvector` extension enabled (`CREATE EXTENSION IF NOT EXISTS vector;`).
 2. Optional environment overrides:
-   - `GROQ_MODEL` — Defaults to `llama-3.3-70b-versatile`. Change if the client requires a different Groq model.
+   - `GROQ_MODEL` — Defaults to `openai/gpt-oss-120b`. Change if the client requires a different Groq model or if a model is deprecated/unavailable on the account.
    - `RAG_MIN_SIMILARITY` — Defaults to `0.25`. Raise it (e.g., `0.35`–`0.45`) to make answers stricter and reduce off-topic matches; lower it if valid queries miss relevant passages.
    - `UPLOAD_DIR` — Path for storing uploaded files (defaults to `backend/uploads`). Point to a persistent volume for containerized deployments.
    - `LOG_LEVEL` — Defaults to `INFO`. Set to `WARNING` in quieter production setups or `DEBUG` while tuning retrieval.

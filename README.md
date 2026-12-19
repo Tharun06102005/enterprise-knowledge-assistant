@@ -5,7 +5,7 @@ An AI-powered internal knowledge assistant built as a monorepo with a **FastAPI*
 ## What It Does
 
 - **Document Ingestion & Indexing** — Upload `.pdf` and `.txt` files (up to 10 MB). The backend extracts text page by page, splits it into overlapping chunks, generates 384-dimensional embeddings with `sentence-transformers/all-MiniLM-L6-v2`, and persists metadata and vectors in PostgreSQL (`pgvector`).
-- **Grounded RAG Chat (`POST /ask`)** — Embeds user questions, retrieves the top-*K* most similar chunks using cosine similarity, and sends only that context to Groq (`llama-3.3-70b-versatile`) with instructions to answer strictly from the provided excerpts and return cited sources (filename and page). If no relevant chunks meet the similarity threshold, it states that clearly instead of guessing.
+- **Grounded RAG Chat (`POST /ask`)** — Embeds user questions, retrieves the top-*K* most similar chunks using cosine similarity, and sends only that context to Groq (`openai/gpt-oss-120b`, configurable via `GROQ_MODEL`) with instructions to answer strictly from the provided excerpts and return cited sources (filename and page). If no relevant chunks meet the similarity threshold, it states that clearly instead of guessing.
 - **Tool-Calling AI Agent (`POST /agent`)** — Uses Groq function calling to decide between three tools:
   - `search_documents` — runs RAG retrieval across uploaded documents.
   - `create_ticket` — validates and persists a support ticket to the `tickets` table.
@@ -37,7 +37,7 @@ flowchart LR
     Settings -->|"app_settings Table"| DB
     Docs --> Disk["Local Storage (UPLOAD_DIR)"]
 
-    RAG --> Groq["Groq API (Llama 3.3 70B)"]
+    RAG --> Groq["Groq API (openai/gpt-oss-120b)"]
     Agent --> Groq
 ```
 
@@ -50,7 +50,7 @@ flowchart LR
 | **Database** | PostgreSQL 16 with `pgvector` (`pgvector/pgvector:pg16`), SQLAlchemy 2.0, `psycopg2-binary` |
 | **Document Parsing** | `pypdf` (page-by-page PDF extraction) |
 | **Embeddings** | `sentence-transformers/all-MiniLM-L6-v2` (384 dimensions) |
-| **LLM & Tool Calling** | Groq API (`llama-3.3-70b-versatile`) |
+| **LLM & Tool Calling** | Groq API (`openai/gpt-oss-120b`, configurable via `GROQ_MODEL`) |
 | **Testing** | `pytest`, FastAPI `TestClient` (`httpx`) |
 | **Local Infra** | Docker Compose |
 
@@ -110,9 +110,10 @@ Required variables:
 | Variable | Description | Default in `.env.example` |
 | --- | --- | --- |
 | `GROQ_API_KEY` | API key for Groq LLM inference and tool calling | `your_groq_api_key_here` |
-| `DATABASE_URL` | PostgreSQL connection URI | `postgresql://postgres:postgres@localhost:5432/enterprise_knowledge` |
+| `GROQ_MODEL` | Groq chat model used for RAG and agent tool calling | `openai/gpt-oss-120b` |
+| `DATABASE_URL` | PostgreSQL connection URI | `postgresql://postgres:postgres@localhost:5433/enterprise_knowledge` |
 
-Optional tuning variables: `GROQ_MODEL` (default `llama-3.3-70b-versatile`), `RAG_MIN_SIMILARITY` (default `0.25`), `UPLOAD_DIR` (default `backend/uploads`), `LOG_LEVEL` (default `INFO`), and frontend `VITE_API_URL` (default `http://localhost:8000`).
+Optional tuning variables: `RAG_MIN_SIMILARITY` (default `0.25`), `UPLOAD_DIR` (default `backend/uploads`), `LOG_LEVEL` (default `INFO`), and frontend `VITE_API_URL` (default `http://localhost:8000`).
 
 ### 2. Start PostgreSQL with `pgvector` (Docker)
 
