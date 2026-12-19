@@ -10,12 +10,23 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pypdf.errors import PdfReadError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database import get_db, init_db
-from app.models import Document
-from app.schemas import DocumentResponse
+from app.models import Chunk, Document
+from app.rag import (
+    DEFAULT_TOP_K,
+    NO_CONTEXT_MESSAGE,
+    embed_query,
+    embed_texts,
+    extract_and_chunk_document,
+    extract_sources,
+    generate_answer,
+    retrieve_relevant_chunks,
+)
+from app.schemas import AskRequest, AskResponse, DocumentResponse, SourceCitation
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -88,8 +99,8 @@ async def health_check() -> dict[str, str]:
 async def upload_document(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-) -> Document:
-    """Accept a PDF or .txt upload, store it on disk, and persist its metadata."""
+) -> DocumentResponse:
+    """Accept a PDF or .txt upload, extract/chunk/embed its text, and persist to DB."""
     if not file.filename:
         logger.warning("Rejected upload with missing filename.")
         raise HTTPException(
@@ -147,33 +158,149 @@ async def upload_document(
             detail="Failed to store uploaded file.",
         ) from exc
 
+    try:
+        chunk_records = extract_and_chunk_document(saved_path, sanitized_name, extension)
+    except (PdfReadError, ValueError, OSError) as exc:
+        saved_path.unlink(missing_ok=True)
+        logger.warning("Failed to extract text from %s: %s", sanitized_name, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Failed to extract text from the uploaded file.",
+        ) from exc
+
+    if not chunk_records:
+        saved_path.unlink(missing_ok=True)
+        logger.warning("No extractable text found in %s", sanitized_name)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No extractable text found in the uploaded file.",
+        )
+
+    try:
+        embeddings = embed_texts([record["text"] for record in chunk_records])
+    except Exception as exc:
+        saved_path.unlink(missing_ok=True)
+        logger.exception("Failed to generate embeddings for %s", sanitized_name)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate document embeddings.",
+        ) from exc
+
     document = Document(
         filename=sanitized_name,
         content_type=normalized_content_type,
         file_size=file_size,
         storage_path=str(saved_path),
-        status="uploaded",
+        status="indexed",
     )
 
     try:
         db.add(document)
+        db.flush()
+
+        chunk_models = [
+            Chunk(
+                document_id=document.id,
+                chunk_index=record["chunk_index"],
+                text=record["text"],
+                page_number=record["page_number"],
+                source_filename=record["source_filename"],
+                embedding=embedding,
+            )
+            for record, embedding in zip(chunk_records, embeddings)
+        ]
+        db.add_all(chunk_models)
         db.commit()
         db.refresh(document)
     except SQLAlchemyError as exc:
         db.rollback()
         if saved_path.exists():
             saved_path.unlink(missing_ok=True)
-        logger.exception("Database error while saving metadata for %s", sanitized_name)
+        logger.exception("Database error while saving document and chunks for %s", sanitized_name)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to save document metadata.",
         ) from exc
 
     logger.info(
-        "Uploaded document id=%s filename=%r content_type=%s size=%d",
+        "Indexed document id=%s filename=%r content_type=%s size=%d chunks=%d",
         document.id,
         document.filename,
         document.content_type,
         document.file_size,
+        len(chunk_models),
     )
-    return document
+    return DocumentResponse(
+        id=document.id,
+        filename=document.filename,
+        content_type=document.content_type,
+        file_size=document.file_size,
+        status=document.status,
+        chunk_count=len(chunk_models),
+        created_at=document.created_at,
+    )
+
+
+@app.post(
+    "/ask",
+    response_model=AskResponse,
+    tags=["qa"],
+)
+def ask_question(
+    payload: AskRequest,
+    db: Session = Depends(get_db),
+) -> AskResponse:
+    """Embed a question, retrieve top 4 relevant chunks, and answer via Groq."""
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Question must not be blank.",
+        )
+
+    try:
+        query_embedding = embed_query(question)
+    except Exception as exc:
+        logger.exception("Failed to embed user question.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to embed question.",
+        ) from exc
+
+    try:
+        results = retrieve_relevant_chunks(db, query_embedding, top_k=DEFAULT_TOP_K)
+    except SQLAlchemyError as exc:
+        logger.exception("Database error during similarity search.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to retrieve relevant document chunks.",
+        ) from exc
+
+    if not results:
+        logger.info("No relevant chunks found for question (length=%d).", len(question))
+        return AskResponse(answer=NO_CONTEXT_MESSAGE, sources=[])
+
+    retrieved_chunks = [chunk for chunk, _score in results]
+    try:
+        answer = generate_answer(question, retrieved_chunks)
+    except RuntimeError as exc:
+        logger.error("LLM configuration error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.exception("Failed to generate answer from Groq.")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to generate answer from LLM.",
+        ) from exc
+
+    sources = [SourceCitation(**source) for source in extract_sources(retrieved_chunks)]
+    logger.info(
+        "Answered question (length=%d) using %d chunk(s) across %d source(s).",
+        len(question),
+        len(retrieved_chunks),
+        len(sources),
+    )
+    return AskResponse(answer=answer, sources=sources)

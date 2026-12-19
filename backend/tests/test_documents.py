@@ -5,48 +5,26 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateTable
 
-from app.database import Base, get_db
+from app.database import get_db
 from app.main import app
 from app.models import EMBEDDING_DIMENSION, Chunk, Document
+from tests.conftest import make_pdf_bytes
 
 
-@pytest.fixture()
-def test_db_session_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Provide an isolated SQLite database and temporary upload directory per test."""
-    db_path = tmp_path / "test.db"
-    upload_dir = tmp_path / "uploads"
-    monkeypatch.setenv("UPLOAD_DIR", str(upload_dir))
-
-    engine = create_engine(
-        f"sqlite:///{db_path}",
-        connect_args={"check_same_thread": False},
-    )
-    TestingSessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
-    Base.metadata.create_all(bind=engine)
-
-    def override_get_db():
-        db = TestingSessionLocal()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    app.dependency_overrides[get_db] = override_get_db
-    try:
-        yield TestingSessionLocal, upload_dir
-    finally:
-        app.dependency_overrides.clear()
-        engine.dispose()
+def _fake_embeddings(texts: list[str]) -> list[list[float]]:
+    return [[0.05] * EMBEDDING_DIMENSION for _ in texts]
 
 
-def test_upload_txt_document_saves_metadata_and_file(test_db_session_factory):
+def test_upload_txt_document_saves_metadata_chunks_and_file(
+    test_db_session_factory, monkeypatch: pytest.MonkeyPatch
+):
     session_factory, upload_dir = test_db_session_factory
+    monkeypatch.setattr("app.main.embed_texts", _fake_embeddings)
     client = TestClient(app)
 
     payload = b"Internal onboarding guide content."
@@ -60,7 +38,8 @@ def test_upload_txt_document_saves_metadata_and_file(test_db_session_factory):
     assert data["filename"] == "onboarding.txt"
     assert data["content_type"] == "text/plain"
     assert data["file_size"] == len(payload)
-    assert data["status"] == "uploaded"
+    assert data["status"] == "indexed"
+    assert data["chunk_count"] == 1
     assert "id" in data
     assert "created_at" in data
 
@@ -74,12 +53,22 @@ def test_upload_txt_document_saves_metadata_and_file(test_db_session_factory):
         assert stored_path.parent == upload_dir
         assert stored_path.read_bytes() == payload
 
+        chunks = db.scalars(select(Chunk)).all()
+        assert len(chunks) == 1
+        assert chunks[0].text == "Internal onboarding guide content."
+        assert chunks[0].page_number == 1
+        assert chunks[0].source_filename == "onboarding.txt"
+        assert len(chunks[0].embedding) == EMBEDDING_DIMENSION
 
-def test_upload_pdf_document_saves_metadata(test_db_session_factory):
+
+def test_upload_pdf_document_saves_metadata_and_page_chunks(
+    test_db_session_factory, monkeypatch: pytest.MonkeyPatch
+):
     session_factory, _upload_dir = test_db_session_factory
+    monkeypatch.setattr("app.main.embed_texts", _fake_embeddings)
     client = TestClient(app)
 
-    payload = b"%PDF-1.4\n%fake test pdf content\n"
+    payload = make_pdf_bytes(["Handbook page one content.", "Handbook page two content."])
     response = client.post(
         "/documents",
         files={"file": ("handbook.pdf", payload, "application/pdf")},
@@ -90,11 +79,17 @@ def test_upload_pdf_document_saves_metadata(test_db_session_factory):
     assert data["filename"] == "handbook.pdf"
     assert data["content_type"] == "application/pdf"
     assert data["file_size"] == len(payload)
+    assert data["chunk_count"] == 2
 
     with session_factory() as db:
         stored = db.get(Document, data["id"])
         assert stored is not None
         assert stored.filename == "handbook.pdf"
+        chunks = db.scalars(select(Chunk).order_by(Chunk.page_number)).all()
+        assert [(c.page_number, c.source_filename) for c in chunks] == [
+            (1, "handbook.pdf"),
+            (2, "handbook.pdf"),
+        ]
 
 
 def test_upload_rejects_unsupported_file_type(test_db_session_factory):
@@ -130,9 +125,12 @@ def test_upload_rejects_empty_file(test_db_session_factory):
         assert db.scalars(select(Document)).all() == []
 
 
-def test_upload_cleans_up_file_on_database_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_upload_cleans_up_file_on_database_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     upload_dir = tmp_path / "uploads"
     monkeypatch.setenv("UPLOAD_DIR", str(upload_dir))
+    monkeypatch.setattr("app.main.embed_texts", _fake_embeddings)
 
     mock_session = MagicMock()
     mock_session.commit.side_effect = SQLAlchemyError("DB write failed")
@@ -170,7 +168,7 @@ def test_chunk_model_pgvector_embedding_dimension_for_minilm(test_db_session_fac
             content_type="application/pdf",
             file_size=123,
             storage_path="/tmp/policy.pdf",
-            status="uploaded",
+            status="indexed",
         )
         db.add(doc)
         db.commit()
