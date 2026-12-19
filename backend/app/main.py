@@ -11,6 +11,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pypdf.errors import PdfReadError
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -18,7 +19,6 @@ from app.agent import run_agent
 from app.database import get_db, init_db
 from app.models import Chunk, Document
 from app.rag import (
-    DEFAULT_TOP_K,
     NO_CONTEXT_MESSAGE,
     embed_query,
     embed_texts,
@@ -33,9 +33,12 @@ from app.schemas import (
     AskRequest,
     AskResponse,
     DocumentResponse,
+    SettingsResponse,
+    SettingsUpdate,
     SourceCitation,
     ToolCallLog,
 )
+from app.settings_service import get_or_create_settings
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -76,7 +79,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -97,6 +100,34 @@ async def unhandled_exception_handler(request: Request, _exc: Exception) -> JSON
 async def health_check() -> dict[str, str]:
     """Return service health status."""
     return {"status": "ok"}
+
+
+@app.get(
+    "/documents",
+    response_model=list[DocumentResponse],
+    tags=["documents"],
+)
+def list_documents(db: Session = Depends(get_db)) -> list[DocumentResponse]:
+    """Return all uploaded documents ordered newest-first with their chunk counts."""
+    stmt = (
+        select(Document, func.count(Chunk.id).label("chunk_count"))
+        .outerjoin(Chunk, Chunk.document_id == Document.id)
+        .group_by(Document.id)
+        .order_by(Document.created_at.desc(), Document.id.desc())
+    )
+    rows = db.execute(stmt).all()
+    return [
+        DocumentResponse(
+            id=doc.id,
+            filename=doc.filename,
+            content_type=doc.content_type,
+            file_size=doc.file_size,
+            status=doc.status,
+            chunk_count=int(chunk_count),
+            created_at=doc.created_at,
+        )
+        for doc, chunk_count in rows
+    ]
 
 
 @app.post(
@@ -276,8 +307,10 @@ def ask_question(
             detail="Failed to embed question.",
         ) from exc
 
+    settings = get_or_create_settings(db)
+
     try:
-        results = retrieve_relevant_chunks(db, query_embedding, top_k=DEFAULT_TOP_K)
+        results = retrieve_relevant_chunks(db, query_embedding, top_k=settings.top_k)
     except SQLAlchemyError as exc:
         logger.exception("Database error during similarity search.")
         raise HTTPException(
@@ -291,7 +324,12 @@ def ask_question(
 
     retrieved_chunks = [chunk for chunk, _score in results]
     try:
-        answer = generate_answer(question, retrieved_chunks)
+        answer = generate_answer(
+            question,
+            retrieved_chunks,
+            company_name=settings.company_name,
+            assistant_tone=settings.assistant_tone,
+        )
     except RuntimeError as exc:
         logger.error("LLM configuration error: %s", exc)
         raise HTTPException(
@@ -332,8 +370,16 @@ def run_agent_endpoint(
             detail="Message must not be blank.",
         )
 
+    settings = get_or_create_settings(db)
+
     try:
-        result = run_agent(message, db)
+        result = run_agent(
+            message,
+            db,
+            company_name=settings.company_name,
+            assistant_tone=settings.assistant_tone,
+            top_k=settings.top_k,
+        )
     except RuntimeError as exc:
         logger.error("Agent configuration error: %s", exc)
         raise HTTPException(
@@ -354,3 +400,55 @@ def run_agent_endpoint(
         len(tool_calls),
     )
     return AgentResponse(answer=result["answer"], tool_calls=tool_calls)
+
+
+@app.get(
+    "/settings",
+    response_model=SettingsResponse,
+    tags=["settings"],
+)
+def read_settings(db: Session = Depends(get_db)) -> SettingsResponse:
+    """Return the persisted assistant settings (initializing defaults on first read)."""
+    return SettingsResponse.model_validate(get_or_create_settings(db))
+
+
+@app.put(
+    "/settings",
+    response_model=SettingsResponse,
+    tags=["settings"],
+)
+def update_settings(
+    payload: SettingsUpdate,
+    db: Session = Depends(get_db),
+) -> SettingsResponse:
+    """Validate and persist updated assistant settings."""
+    company_name = payload.company_name.strip()
+    if not company_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Company name must not be blank.",
+        )
+
+    settings = get_or_create_settings(db)
+    settings.company_name = company_name
+    settings.assistant_tone = payload.assistant_tone
+    settings.top_k = payload.top_k
+    try:
+        db.commit()
+        db.refresh(settings)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database error while updating settings.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save settings.",
+        ) from exc
+
+    logger.info(
+        "Updated settings: company_name=%r tone=%s top_k=%d",
+        settings.company_name,
+        settings.assistant_tone,
+        settings.top_k,
+    )
+    return SettingsResponse.model_validate(settings)
+

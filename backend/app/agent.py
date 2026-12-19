@@ -11,6 +11,11 @@ from sqlalchemy.orm import Session
 
 from app.models import Ticket
 from app.rag import DEFAULT_TOP_K, embed_query, get_groq_model, retrieve_relevant_chunks
+from app.settings_service import (
+    DEFAULT_ASSISTANT_TONE,
+    DEFAULT_COMPANY_NAME,
+    get_tone_instruction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -113,11 +118,33 @@ def _require_non_empty_str(value: Any, field_name: str, max_length: int | None =
     return cleaned
 
 
-def tool_search_documents(db: Session, query: Any) -> dict[str, Any]:
+def build_agent_system_prompt(
+    company_name: str = DEFAULT_COMPANY_NAME,
+    assistant_tone: str = DEFAULT_ASSISTANT_TONE,
+) -> str:
+    """Build the agent system prompt incorporating configured company name and tone."""
+    tone_instruction = get_tone_instruction(assistant_tone)
+    return (
+        f"You are the {company_name} knowledge assistant agent with access to tools:\n"
+        "1. search_documents: search uploaded company documents for factual information.\n"
+        "2. create_ticket: create a support ticket in the database.\n"
+        "3. draft_email: draft an email without sending it.\n\n"
+        f"{tone_instruction} "
+        "Decide which tool(s) to use based on the user's request. "
+        "When answering factual questions, use search_documents and base your answer ONLY "
+        "on the returned results (cite filename and page). If no relevant documents are found, "
+        "state that clearly instead of guessing. "
+        "When creating a ticket, confirm the ticket ID, priority, and status. "
+        "When drafting an email, clearly note that it is only a draft and has not been sent. "
+        "If a tool call fails, explain the failure honestly."
+    )
+
+
+def tool_search_documents(db: Session, query: Any, top_k: int = DEFAULT_TOP_K) -> dict[str, Any]:
     """Run RAG semantic retrieval over uploaded document chunks."""
     clean_query = _require_non_empty_str(query, "query", max_length=2000)
     query_embedding = embed_query(clean_query)
-    results = retrieve_relevant_chunks(db, query_embedding, top_k=DEFAULT_TOP_K)
+    results = retrieve_relevant_chunks(db, query_embedding, top_k=top_k)
     matches = [
         {
             "text": chunk.text,
@@ -188,7 +215,12 @@ def tool_draft_email(to: Any, subject: Any, body: Any) -> dict[str, Any]:
     }
 
 
-def execute_tool(name: str, raw_arguments: str | None, db: Session) -> dict[str, Any]:
+def execute_tool(
+    name: str,
+    raw_arguments: str | None,
+    db: Session,
+    top_k: int = DEFAULT_TOP_K,
+) -> dict[str, Any]:
     """Parse arguments, execute a named tool safely, and return a structured log entry."""
     arguments: dict[str, Any] = {}
     try:
@@ -208,7 +240,7 @@ def execute_tool(name: str, raw_arguments: str | None, db: Session) -> dict[str,
 
     try:
         if name == "search_documents":
-            result = tool_search_documents(db, query=arguments.get("query"))
+            result = tool_search_documents(db, query=arguments.get("query"), top_k=top_k)
         elif name == "create_ticket":
             result = tool_create_ticket(
                 db,
@@ -278,13 +310,20 @@ def run_agent(
     db: Session,
     client: Any | None = None,
     max_iterations: int = MAX_AGENT_ITERATIONS,
+    company_name: str = DEFAULT_COMPANY_NAME,
+    assistant_tone: str = DEFAULT_ASSISTANT_TONE,
+    top_k: int = DEFAULT_TOP_K,
 ) -> dict[str, Any]:
     """Run the Groq tool-calling loop and return the final answer plus tool call logs."""
     groq_client = client if client is not None else create_groq_client()
     model_name = get_groq_model()
 
+    system_prompt = build_agent_system_prompt(
+        company_name=company_name,
+        assistant_tone=assistant_tone,
+    )
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": message},
     ]
     tool_call_logs: list[dict[str, Any]] = []
@@ -326,7 +365,7 @@ def run_agent(
         )
 
         for tc in requested_calls:
-            log_entry = execute_tool(tc.function.name, tc.function.arguments, db)
+            log_entry = execute_tool(tc.function.name, tc.function.arguments, db, top_k=top_k)
             tool_call_logs.append(log_entry)
             messages.append(
                 {

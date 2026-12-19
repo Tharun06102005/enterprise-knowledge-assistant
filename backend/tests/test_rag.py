@@ -101,7 +101,7 @@ def test_ask_retrieves_top_4_chunks_and_cites_sources(
     monkeypatch.setattr("app.main.embed_query", lambda _q: _basis_vector(0))
     captured: dict[str, object] = {}
 
-    def fake_generate_answer(question: str, chunks: list[Chunk]) -> str:
+    def fake_generate_answer(question: str, chunks: list[Chunk], **_kwargs) -> str:
         captured["question"] = question
         captured["texts"] = [c.text for c in chunks]
         return "Employees receive paid annual leave [policies.pdf, Page 1]."
@@ -221,8 +221,8 @@ def test_build_rag_prompt_restricts_to_context():
     system_prompt, user_prompt = build_rag_prompt("Can I work remotely?", [chunk])
 
     assert "ONLY" in system_prompt
-    assert "not guessing" in system_prompt.lower() or "instead of guessing" in system_prompt.lower()
-    assert system_prompt == SYSTEM_PROMPT
+    assert "instead of guessing" in system_prompt.lower()
+    assert "Enterprise" in system_prompt
     assert "handbook.pdf" in user_prompt
     assert "Page 3" in user_prompt
     assert "Remote work is allowed on Fridays." in user_prompt

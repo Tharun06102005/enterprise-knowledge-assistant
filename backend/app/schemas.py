@@ -1,9 +1,11 @@
 """Pydantic request and response schemas for the API."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+AssistantTone = Literal["professional", "concise", "friendly", "technical"]
 
 
 class DocumentResponse(BaseModel):
@@ -61,3 +63,22 @@ class AgentResponse(BaseModel):
 
     answer: str
     tool_calls: list[ToolCallLog]
+
+
+class SettingsUpdate(BaseModel):
+    """Request payload for updating assistant settings."""
+
+    company_name: str = Field(..., min_length=1, max_length=120)
+    assistant_tone: AssistantTone
+    top_k: int = Field(..., ge=1, le=20)
+
+
+class SettingsResponse(BaseModel):
+    """Persisted assistant configuration returned by /settings."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    company_name: str
+    assistant_tone: AssistantTone
+    top_k: int
+    updated_at: datetime

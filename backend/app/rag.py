@@ -11,6 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Chunk
+from app.settings_service import (
+    DEFAULT_ASSISTANT_TONE,
+    DEFAULT_COMPANY_NAME,
+    get_tone_instruction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -210,22 +215,52 @@ def retrieve_relevant_chunks(
     return [(chunk, sim) for chunk, sim in scored[:top_k] if sim >= threshold]
 
 
-def build_rag_prompt(question: str, chunks: list[Chunk]) -> tuple[str, str]:
+def build_rag_system_prompt(
+    company_name: str = DEFAULT_COMPANY_NAME,
+    assistant_tone: str = DEFAULT_ASSISTANT_TONE,
+) -> str:
+    """Build the RAG system prompt incorporating configured company name and tone."""
+    tone_instruction = get_tone_instruction(assistant_tone)
+    return (
+        f"You are the {company_name} knowledge assistant. {tone_instruction} "
+        "Answer the user's question using ONLY the provided context excerpts. "
+        "Cite the relevant source filename and page number in your answer when available. "
+        "If the provided context does not contain enough information to answer the question, "
+        "state clearly that you could not find relevant information in the provided documents "
+        "instead of guessing."
+    )
+
+
+def build_rag_prompt(
+    question: str,
+    chunks: list[Chunk],
+    company_name: str = DEFAULT_COMPANY_NAME,
+    assistant_tone: str = DEFAULT_ASSISTANT_TONE,
+) -> tuple[str, str]:
     """Build system and user prompts containing only the retrieved context excerpts."""
     context_blocks = [
         f"[Source {idx}: {chunk.source_filename}, Page {chunk.page_number}]\n{chunk.text}"
         for idx, chunk in enumerate(chunks, start=1)
     ]
     context_text = "\n\n".join(context_blocks)
+    system_prompt = build_rag_system_prompt(
+        company_name=company_name,
+        assistant_tone=assistant_tone,
+    )
     user_prompt = (
         f"Context:\n{context_text}\n\n"
         f"Question: {question}\n\n"
         "Answer using only the context above."
     )
-    return SYSTEM_PROMPT, user_prompt
+    return system_prompt, user_prompt
 
 
-def generate_answer(question: str, chunks: list[Chunk]) -> str:
+def generate_answer(
+    question: str,
+    chunks: list[Chunk],
+    company_name: str = DEFAULT_COMPANY_NAME,
+    assistant_tone: str = DEFAULT_ASSISTANT_TONE,
+) -> str:
     """Send the retrieved context and question to Groq (Llama 3.3 70B)."""
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
@@ -233,7 +268,12 @@ def generate_answer(question: str, chunks: list[Chunk]) -> str:
 
     from groq import Groq
 
-    system_prompt, user_prompt = build_rag_prompt(question, chunks)
+    system_prompt, user_prompt = build_rag_prompt(
+        question,
+        chunks,
+        company_name=company_name,
+        assistant_tone=assistant_tone,
+    )
     client = Groq(api_key=api_key)
     completion = client.chat.completions.create(
         model=get_groq_model(),

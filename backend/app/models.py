@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM models for uploaded documents and embedded text chunks."""
+"""SQLAlchemy ORM models for documents, chunks, tickets, and application settings."""
 
 from datetime import datetime
 
@@ -76,5 +76,22 @@ class Ticket(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
+        nullable=False,
+    )
+
+
+class AppSettings(Base):
+    """Singleton configuration row for assistant behavior and retrieval settings."""
+
+    __tablename__ = "app_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_name: Mapped[str] = mapped_column(String(120), nullable=False, default="Enterprise")
+    assistant_tone: Mapped[str] = mapped_column(String(40), nullable=False, default="professional")
+    top_k: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
         nullable=False,
     )
