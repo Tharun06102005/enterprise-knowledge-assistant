@@ -44,3 +44,7 @@ pnpm-debug.log*
 # OS files
 .DS_Store
 Thumbs.db
+
+# Uploaded documents
+uploads/
+backend/uploads/
