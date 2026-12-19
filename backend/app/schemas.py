@@ -1,6 +1,7 @@
 """Pydantic request and response schemas for the API."""
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -37,3 +38,26 @@ class AskResponse(BaseModel):
 
     answer: str
     sources: list[SourceCitation]
+
+
+class AgentRequest(BaseModel):
+    """Message payload for the tool-calling /agent endpoint."""
+
+    message: str = Field(..., min_length=1, max_length=2000)
+
+
+class ToolCallLog(BaseModel):
+    """Execution record for a single tool invocation made by the agent."""
+
+    tool_name: str
+    arguments: dict[str, Any]
+    result: dict[str, Any]
+    status: str
+    error: str | None = None
+
+
+class AgentResponse(BaseModel):
+    """Final answer and tool execution log returned by POST /agent."""
+
+    answer: str
+    tool_calls: list[ToolCallLog]

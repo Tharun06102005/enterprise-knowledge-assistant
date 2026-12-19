@@ -14,6 +14,7 @@ from pypdf.errors import PdfReadError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.agent import run_agent
 from app.database import get_db, init_db
 from app.models import Chunk, Document
 from app.rag import (
@@ -26,7 +27,15 @@ from app.rag import (
     generate_answer,
     retrieve_relevant_chunks,
 )
-from app.schemas import AskRequest, AskResponse, DocumentResponse, SourceCitation
+from app.schemas import (
+    AgentRequest,
+    AgentResponse,
+    AskRequest,
+    AskResponse,
+    DocumentResponse,
+    SourceCitation,
+    ToolCallLog,
+)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -304,3 +313,44 @@ def ask_question(
         len(sources),
     )
     return AskResponse(answer=answer, sources=sources)
+
+
+@app.post(
+    "/agent",
+    response_model=AgentResponse,
+    tags=["agent"],
+)
+def run_agent_endpoint(
+    payload: AgentRequest,
+    db: Session = Depends(get_db),
+) -> AgentResponse:
+    """Run the Groq tool-calling agent and return the final answer and tool call log."""
+    message = payload.message.strip()
+    if not message:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Message must not be blank.",
+        )
+
+    try:
+        result = run_agent(message, db)
+    except RuntimeError as exc:
+        logger.error("Agent configuration error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.exception("Failed to run agent with Groq.")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to run agent with LLM.",
+        ) from exc
+
+    tool_calls = [ToolCallLog(**entry) for entry in result["tool_calls"]]
+    logger.info(
+        "Agent completed request (length=%d) with %d tool call(s).",
+        len(message),
+        len(tool_calls),
+    )
+    return AgentResponse(answer=result["answer"], tool_calls=tool_calls)
